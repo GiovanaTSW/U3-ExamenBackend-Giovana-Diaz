@@ -24,15 +24,13 @@ def get_account_for_session(
 ) -> Account:
     require_permission(session, "accounts.read")
     account = store.get_account(account_id)
-    if account is None:
+    # Un solo mensaje para los tres casos: no revela si la cuenta existe.
+    if (
+        account is None
+        or not account.is_active
+        or account.company_id != session.company_id
+    ):
         raise ValidationError("Cuenta no disponible")
-
-    # TODO EXAMEN 1 — AISLAMIENTO ENTRE EMPRESAS
-    # También debe rechazarse cuando:
-    #   - account.company_id no coincide con session.company_id;
-    #   - account.is_active es False.
-    # Usa exactamente ValidationError("Cuenta no disponible").
-    # No incluyas nombre, saldo, empresa ni identificadores en el mensaje.
     return account
 
 
