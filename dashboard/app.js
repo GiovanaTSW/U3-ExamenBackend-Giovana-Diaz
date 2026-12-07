@@ -68,14 +68,27 @@ const CREATE_TRANSACTION = `
   }
 `;
 
-async function graphql(query, variables = {}) {
+// Solo la carga más reciente puede pintar el dashboard. La secuencia descarta
+// respuestas viejas y AbortController cancela la petición en el navegador.
+let latestRequest = 0;
+let activeController = null;
+
+function beginRequest() {
+  activeController?.abort();
+  activeController = new AbortController();
+  latestRequest += 1;
+  return { id: latestRequest, signal: activeController.signal };
+}
+
+async function graphql(query, variables = {}, { signal, token = elements.token.value } = {}) {
   const response = await fetch("/graphql", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${elements.token.value}`,
+      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({ query, variables }),
+    signal,
   });
   const payload = await response.json();
   if (!response.ok || payload.errors) {
@@ -97,10 +110,15 @@ function formatMoney(value) {
 }
 
 async function loadAccounts() {
+  // Cambiar de sesión invalida lo pendiente y borra lo de la sesión anterior.
+  const request = beginRequest();
   setStatus("Cargando cuentas…");
   elements.account.innerHTML = "";
+  elements.mutationResult.textContent = "Todavía no se ha ejecutado.";
+  clearDashboard();
   try {
-    const data = await graphql(ACCOUNTS_QUERY);
+    const data = await graphql(ACCOUNTS_QUERY, {}, request);
+    if (request.id !== latestRequest) return;
     for (const account of data.accounts) {
       const option = document.createElement("option");
       option.value = account.id;
@@ -113,6 +131,7 @@ async function loadAccounts() {
     }
     await loadSeries();
   } catch (error) {
+    if (request.id !== latestRequest) return;
     setStatus(error.message, true);
     clearDashboard();
   }
@@ -125,6 +144,7 @@ async function loadSeries() {
   const requestedTo = elements.toDate.value;
   const delayMs = Number(elements.delay.value);
 
+  const request = beginRequest();
   setStatus(`Consultando ${requestedFrom} a ${requestedTo}…`);
   try {
     const data = await graphql(SERIES_QUERY, {
@@ -132,15 +152,14 @@ async function loadSeries() {
       fromDate: requestedFrom,
       toDate: requestedTo,
       delayMs,
-    });
+    }, request);
+    if (request.id !== latestRequest) return;
 
-    // TODO EXAMEN 4 — RESPUESTAS FUERA DE ORDEN
-    // Si una petición lenta termina después que otra más reciente, este código
-    // pinta datos obsoletos. Implementa una estrategia y explica en README.md
-    // por qué elegiste AbortController, un número de secuencia u otra opción.
     renderSeries(data.accountFinancialSeries);
     setStatus(`Actualizado: ${data.accountFinancialSeries.accountName}.`);
   } catch (error) {
+    // Incluye el AbortError de una petición cancelada: ya no es la vigente.
+    if (request.id !== latestRequest) return;
     setStatus(error.message, true);
     clearDashboard();
   }
@@ -283,6 +302,7 @@ function renderChart(points) {
 
 async function runDuplicateTest() {
   if (!elements.account.value) return;
+  const token = elements.token.value;
   const key = crypto.randomUUID();
   const input = {
     accountId: elements.account.value,
@@ -295,8 +315,10 @@ async function runDuplicateTest() {
   elements.duplicateTest.disabled = true;
   elements.mutationResult.textContent = "Enviando…";
   try {
-    const first = await graphql(CREATE_TRANSACTION, { input });
-    const second = await graphql(CREATE_TRANSACTION, { input });
+    const first = await graphql(CREATE_TRANSACTION, { input }, { token });
+    const second = await graphql(CREATE_TRANSACTION, { input }, { token });
+    // Si cambió la sesión, estos identificadores ya no deben mostrarse.
+    if (token !== elements.token.value) return;
     elements.mutationResult.textContent = JSON.stringify(
       {
         firstId: first.createTransaction.id,
@@ -310,6 +332,7 @@ async function runDuplicateTest() {
     );
     await loadSeries();
   } catch (error) {
+    if (token !== elements.token.value) return;
     elements.mutationResult.textContent = `Error: ${error.message}`;
   } finally {
     elements.duplicateTest.disabled = false;
