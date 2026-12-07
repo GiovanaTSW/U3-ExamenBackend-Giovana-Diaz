@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 from .auth import require_permission
@@ -34,6 +34,12 @@ def get_account_for_session(
     return account
 
 
+def _signed_amount(transaction: Transaction) -> Decimal:
+    if transaction.transaction_type == "INCOME":
+        return transaction.amount
+    return -transaction.amount
+
+
 def build_financial_series(
     store: Store,
     session: Session,
@@ -48,31 +54,32 @@ def build_financial_series(
     account = get_account_for_session(store, session, account_id)
     transactions = store.list_transactions(account.id)
 
-    # TODO EXAMEN 2 — INVARIANTES DE LA SERIE FINANCIERA
-    # La implementación actual tiene tres defectos intencionales:
-    #   - ignora movimientos activos anteriores al período;
-    #   - incluye movimientos inactivos;
-    #   - omite los días sin movimientos.
-    # El último balance debe coincidir con:
-    # openingBalance + suma de net del período.
-    opening_balance = account.opening_balance
-    by_day: dict[date, dict[str, Decimal]] = defaultdict(
-        lambda: {"income": Decimal("0.00"), "expense": Decimal("0.00")}
+    # Los movimientos inactivos no participan en ningún cálculo.
+    active = [item for item in transactions if item.is_active]
+
+    # account.opening_balance es el saldo base; el saldo inicial del período
+    # le suma el net de los movimientos anteriores a from_date.
+    opening_balance = account.opening_balance + sum(
+        (_signed_amount(item) for item in active if item.transaction_date < from_date),
+        Decimal("0.00"),
     )
 
-    for transaction in transactions:
+    by_day: dict[date, dict[str, Decimal]] = defaultdict(
+        lambda: {"INCOME": Decimal("0.00"), "EXPENSE": Decimal("0.00")}
+    )
+    for transaction in active:
         if from_date <= transaction.transaction_date <= to_date:
-            bucket = by_day[transaction.transaction_date]
-            if transaction.transaction_type == "INCOME":
-                bucket["income"] += transaction.amount
-            else:
-                bucket["expense"] += transaction.amount
+            by_day[transaction.transaction_date][transaction.transaction_type] += (
+                transaction.amount
+            )
 
     balance = opening_balance
     points: list[FinancialPoint] = []
-    for current_date in sorted(by_day):
-        income = by_day[current_date]["income"]
-        expense = by_day[current_date]["expense"]
+    # Recorre el calendario, no los movimientos: los días vacíos también cuentan.
+    for offset in range((to_date - from_date).days + 1):
+        current_date = from_date + timedelta(days=offset)
+        income = by_day[current_date]["INCOME"]
+        expense = by_day[current_date]["EXPENSE"]
         net = income - expense
         balance += net
         points.append(
@@ -116,6 +123,9 @@ def create_transaction(
         amount = Decimal(amount_text)
     except InvalidOperation as error:
         raise ValidationError("Importe inválido") from error
+    # Decimal acepta "NaN" e "Infinity", que no son importes.
+    if not amount.is_finite():
+        raise ValidationError("Importe inválido")
 
     if amount <= 0 or amount.as_tuple().exponent < -2:
         raise ValidationError("El importe debe ser positivo y tener máximo dos decimales")
